@@ -1,15 +1,18 @@
-package internal
+package livebridge
 
 import (
 	"fmt"
 	"net"
+	"slices"
 	"sync"
+
+	"LiveBridge_RTMP/internal/protocol/rtmp"
 )
 
 // Stream state caching
 type StreamState struct {
-	publisher     *RTMPSession
-	subscribers   []*RTMPSession
+	publisher     *rtmp.RTMPSession
+	subscribers   []*rtmp.RTMPSession
 	metaData      []byte // Cached onMetaData payload
 	videoSeq      []byte // Cached AVC/HEVC sequence header
 	audioSeq      []byte // Cached AAC sequence header
@@ -18,9 +21,7 @@ type StreamState struct {
 }
 
 type RTMPServer struct {
-	port     string
-	listener net.Listener
-	sessions []*RTMPSession
+	port string
 
 	mu      sync.RWMutex
 	streams map[string]*StreamState
@@ -33,30 +34,48 @@ func NewServer(port string) *RTMPServer {
 	}
 }
 
-func (server *RTMPServer) RunLoop() (err error) {
-	if server.listener, err = net.Listen("tcp", server.port); err != nil {
-		return
+func (server *RTMPServer) RunLoop() error {
+	listener, err := net.Listen("tcp", server.port)
+	if err != nil {
+		return err
 	}
-	for {
-		var conn net.Conn
-		conn, err = server.listener.Accept()
-		if err != nil {
-			return
-		}
-		session := newRTMPSession(conn, server)
-		server.sessions = append(server.sessions, session)
+	defer listener.Close()
 
-		// Launch the session handler in a separate goroutine
-		// so it doesn't block the server from accepting new connections.
-		go func(s *RTMPSession) {
-			if err = s.handleCurrentConnection(); err != nil {
-				return
-			}
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return err
+		}
+		session := rtmp.NewRTMPSession(conn, server)
+		go func(s *rtmp.RTMPSession) {
+			defer server.removeSession(s)
+			_ = s.HandleCurrentConnection()
 		}(session)
 	}
 }
 
-func (server *RTMPServer) onPublish(session *RTMPSession, streamName string) (err error) {
+func (server *RTMPServer) removeSession(session *rtmp.RTMPSession) {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+
+	for name, state := range server.streams {
+		state.subscribers = slices.DeleteFunc(state.subscribers, func(sub *rtmp.RTMPSession) bool {
+			return sub == session
+		})
+		if state.publisher == session {
+			for _, sub := range state.subscribers {
+				sub.IsWaitingForKeyframe = true
+			}
+			state = &StreamState{subscribers: state.subscribers}
+			server.streams[name] = state
+		}
+		if state.publisher == nil && len(state.subscribers) == 0 {
+			delete(server.streams, name)
+		}
+	}
+}
+
+func (server *RTMPServer) OnPublish(session *rtmp.RTMPSession, streamName string) (err error) {
 	server.mu.Lock()
 	defer server.mu.Unlock()
 
@@ -68,7 +87,7 @@ func (server *RTMPServer) onPublish(session *RTMPSession, streamName string) (er
 	return
 }
 
-func (server *RTMPServer) onPlay(session *RTMPSession, streamName string) (err error) {
+func (server *RTMPServer) OnPlay(session *rtmp.RTMPSession, streamName string) (err error) {
 	server.mu.Lock()
 	defer server.mu.Unlock()
 
@@ -79,25 +98,25 @@ func (server *RTMPServer) onPlay(session *RTMPSession, streamName string) (err e
 	}
 
 	// Force the player to wait for a clean Keyframe before decoding
-	session.isWaitingForKeyframe = true
+	session.IsWaitingForKeyframe = true
 	state.subscribers = append(state.subscribers, session)
 	fmt.Printf("Stream play requested: '%s'\n", streamName)
 
 	// IMMEDITATELY replay initialization data to this new subscriber
 	if state.metaData != nil {
-		_ = session.writeMessage(4, 0, 18, 1, state.metaData)
+		_ = session.WriteMessage(4, 0, 18, 1, state.metaData)
 	}
 	if state.videoSeq != nil {
-		_ = session.writeMessage(4, 0, 9, 1, state.videoSeq)
+		_ = session.WriteMessage(4, 0, 9, 1, state.videoSeq)
 	}
 	if state.audioSeq != nil {
-		_ = session.writeMessage(4, 0, 8, 1, state.audioSeq)
+		_ = session.WriteMessage(4, 0, 8, 1, state.audioSeq)
 	}
 
 	return
 }
 
-func (server *RTMPServer) onVideoData(session *RTMPSession, timestamp uint32, data []byte) (err error) {
+func (server *RTMPServer) OnVideoData(session *rtmp.RTMPSession, timestamp uint32, data []byte) (err error) {
 	server.mu.Lock() // FIXED: Changed from RLock to Lock
 	defer server.mu.Unlock()
 
@@ -113,17 +132,17 @@ func (server *RTMPServer) onVideoData(session *RTMPSession, timestamp uint32, da
 			isKeyframe := len(data) >= 1 && (data[0]>>4) == 1
 
 			for _, sub := range state.subscribers {
-				if sub.is_active {
-					if sub.isWaitingForKeyframe {
+				if sub.IsActive() {
+					if sub.IsWaitingForKeyframe {
 						if isKeyframe && (len(data) >= 2 && data[1] == 1) {
 							// It's a keyframe NALU (not a sequence header), we can start forwarding!
-							sub.isWaitingForKeyframe = false
+							sub.IsWaitingForKeyframe = false
 						} else {
 							// Drop delta frames (P/B frames) until we see a Keyframe
 							continue
 						}
 					}
-					_ = sub.writeMessage(4, timestamp, 9, 1, data)
+					_ = sub.WriteMessage(4, timestamp, 9, 1, data)
 				}
 			}
 			break
@@ -132,7 +151,7 @@ func (server *RTMPServer) onVideoData(session *RTMPSession, timestamp uint32, da
 	return
 }
 
-func (server *RTMPServer) onAudioData(session *RTMPSession, timestamp uint32, data []byte) (err error) {
+func (server *RTMPServer) OnAudioData(session *rtmp.RTMPSession, timestamp uint32, data []byte) (err error) {
 	server.mu.Lock() // FIXED: Changed from RLock to Lock
 	defer server.mu.Unlock()
 
@@ -145,10 +164,10 @@ func (server *RTMPServer) onAudioData(session *RTMPSession, timestamp uint32, da
 			}
 
 			for _, sub := range state.subscribers {
-				if sub.is_active {
+				if sub.IsActive() {
 					// Don't send audio until the video decoder is primed with a keyframe
-					if !sub.isWaitingForKeyframe {
-						_ = sub.writeMessage(4, timestamp, 8, 1, data)
+					if !sub.IsWaitingForKeyframe {
+						_ = sub.WriteMessage(4, timestamp, 8, 1, data)
 					}
 				}
 			}
@@ -158,7 +177,7 @@ func (server *RTMPServer) onAudioData(session *RTMPSession, timestamp uint32, da
 	return
 }
 
-func (server *RTMPServer) onMetaData(session *RTMPSession, timestamp uint32, data []byte) (err error) {
+func (server *RTMPServer) OnMetaData(session *rtmp.RTMPSession, timestamp uint32, data []byte) (err error) {
 	server.mu.Lock() // FIXED: Changed from RLock to Lock
 	defer server.mu.Unlock()
 
@@ -169,8 +188,8 @@ func (server *RTMPServer) onMetaData(session *RTMPSession, timestamp uint32, dat
 			copy(state.metaData, data)
 
 			for _, sub := range state.subscribers {
-				if sub.is_active {
-					_ = sub.writeMessage(4, timestamp, 18, 1, data)
+				if sub.IsActive() {
+					_ = sub.WriteMessage(4, timestamp, 18, 1, data)
 				}
 			}
 			break
